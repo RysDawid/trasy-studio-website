@@ -7,6 +7,8 @@
 // GET  ?a=list                    [K]   { folders, files } (kosz razem, pole trashed); czyści kosz starszy niż 30 dni
 // GET  ?a=info                    [K]   sugerowany rozmiar kawałka, limity, zajęte i wolne miejsce
 // POST ?a=chunk&id&i&n            [K]   body: surowe bajty kawałka (kolejno, ponowienie tego samego i bez szkody)
+// POST ?a=fetch&id                [K]   body JSON { url }: serwer pobiera plik z sieci jako wysyłkę id → { name, mime, size }; potem commit
+// POST ?a=part&id                 [K]   treść wysyłki id przed zatwierdzeniem (przeglądarka liczy z niej miniaturę)
 // POST ?a=commit&id               [K]   body JSON { name, folder, mime, meta, thumb (JPEG base64) } → { file, dup }
 // POST ?a=op                      [K]   body JSON { op: mkdir|rename|move|trash|restore|purge, ... } → { folders, files, usage[, created] }
 // POST ?a=usage                   [K]   body JSON { project: { id, name }, blobs: [...] }: pliki Biblioteki użyte w projekcie (D-073);
@@ -220,6 +222,112 @@ if ($a === 'chunk') {
   if ($state['size'] + $size > MAX_FILE) { @unlink($part); @unlink($stateFile); fail(413, 'Plik za duży (najwyżej 2 GB).'); }
   file_put_contents($stateFile, json_encode(['done' => $i + 1, 'size' => $state['size'] + $size, 'n' => $n]));
   out(200, ['received' => $i]);
+}
+
+// --- plik z linku: tylko http(s) na porcie 80 / 443 i publiczne adresy IP (połączenie z adresem już sprawdzonym, także po przekierowaniu),
+// żeby serwer nie sięgał do własnej sieci. LIB_FETCH_LOCAL=1: tylko testy na komputerze (serwer plików na 127.0.0.1).
+const FETCH_S = 280;
+function fetch_target(string $url): array {
+  $local = getenv('LIB_FETCH_LOCAL') === '1';
+  $u = parse_url($url);
+  $scheme = strtolower((string) ($u['scheme'] ?? ''));
+  $host = strtolower((string) ($u['host'] ?? ''));
+  if (!in_array($scheme, ['http', 'https'], true) || $host === '' || isset($u['user']) || preg_match('/[\x00-\x20\x7f]/', $url)) throw new InvalidArgumentException('Nieprawidłowy link.');
+  $port = $u['port'] ?? ($scheme === 'https' ? 443 : 80);
+  if (!$local && !in_array($port, [80, 443], true)) throw new InvalidArgumentException('Nieprawidłowy link: niedozwolony port.');
+  $ips = gethostbynamel($host) ?: [];
+  if (!$ips) throw new InvalidArgumentException("Nie znaleziono serwera: $host");
+  foreach ($ips as $ip) {
+    $public = filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4 | FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)
+      && (ip2long($ip) & 0xFFC00000) !== ip2long('100.64.0.0') && (ip2long($ip) >> 28) !== 14; // sieć operatora, multicast
+    if (!$public && !$local) throw new InvalidArgumentException('Link prowadzi do sieci prywatnej.');
+  }
+  $path = ($u['path'] ?? '/') . (isset($u['query']) ? "?{$u['query']}" : '');
+  return ['addr' => "$scheme://{$ips[0]}:$port$path", 'host' => $host, 'header' => $host . (isset($u['port']) ? ":$port" : ''), 'base' => "$scheme://$host" . (isset($u['port']) ? ":$port" : ''), 'path' => $u['path'] ?? '/'];
+}
+function fetch_open(string $url, int $until): array {
+  for ($hop = 0; $hop < 6; $hop++) {
+    $t = fetch_target($url);
+    $ctx = stream_context_create([
+      'http' => ['method' => 'GET', 'follow_location' => 0, 'ignore_errors' => true, 'protocol_version' => 1.1, 'timeout' => 30,
+        'header' => ["Host: {$t['header']}", 'User-Agent: Mozilla/5.0', 'Accept: */*', 'Connection: close']],
+      'ssl' => ['peer_name' => $t['host'], 'verify_peer' => true, 'verify_peer_name' => true],
+    ]);
+    $fh = @fopen($t['addr'], 'rb', false, $ctx);
+    if (!$fh) throw new InvalidArgumentException("Nie mogę połączyć się z: {$t['host']}");
+    $code = 0; $h = [];
+    foreach (stream_get_meta_data($fh)['wrapper_data'] ?? [] as $line) {
+      if (preg_match('#^HTTP/\S+\s+(\d{3})#', $line, $m)) { $code = (int) $m[1]; $h = []; }
+      elseif (str_contains($line, ':')) { [$k, $v] = explode(':', $line, 2); $h[strtolower(trim($k))] = trim($v); }
+    }
+    if ($code >= 300 && $code < 400 && !empty($h['location'])) {
+      fclose($fh);
+      $to = $h['location'];
+      $url = preg_match('#^https?://#i', $to) ? $to : (str_starts_with($to, '//') ? strstr($t['base'], '//', true) . $to
+        : $t['base'] . (str_starts_with($to, '/') ? $to : rtrim(substr($t['path'], 0, (int) strrpos($t['path'], '/')), '/') . "/$to"));
+      if (time() > $until) break;
+      continue;
+    }
+    if ($code !== 200) { fclose($fh); throw new InvalidArgumentException("Strona odpowiedziała błędem $code."); }
+    return [$fh, $h, $t];
+  }
+  throw new InvalidArgumentException('Za dużo przekierowań.');
+}
+// nazwa z nagłówka albo z adresu; bez znanego rozszerzenia: z typu pliku
+function fetch_name(array $h, string $path, string $host, string $mime): string {
+  $d = $h['content-disposition'] ?? '';
+  $name = preg_match("/filename\*\s*=\s*UTF-8''([^;]+)/i", $d, $m) ? rawurldecode(trim($m[1], " \"")) : (preg_match('/filename\s*=\s*(?:"([^"]*)"|([^;]+))/i', $d, $m) ? trim($m[1] ?: ($m[2] ?? '')) : '');
+  if ($name === '') $name = rawurldecode(basename($path));
+  if (!preg_match('//u', $name)) $name = ''; // nie UTF-8
+  $name = trim(preg_replace('/[\x00-\x1f\x7f\/\\\\]/u', '', $name) ?? '');
+  if (preg_match('/^.*?(.{1,180})$/us', $name, $m)) $name = $m[1]; // koniec z rozszerzeniem
+  if ($name === '') $name = $host;
+  $ext = $mime === 'application/octet-stream' ? false : array_search($mime, MIME, true);
+  if (!isset(MIME[strtolower(pathinfo($name, PATHINFO_EXTENSION))]) && $ext) $name .= ".$ext";
+  return $name;
+}
+if ($a === 'fetch') {
+  $id = (string) ($_GET['id'] ?? '');
+  if (!preg_match('/^[a-zA-Z0-9-]{8,64}$/', $id)) fail(400, 'Nieprawidłowe id wysyłki.');
+  if (!ini_get('allow_url_fopen')) fail(501, 'Serwer nie pozwala pobierać plików z sieci.');
+  $b = json_decode((string) file_get_contents('php://input'), true) ?: [];
+  @set_time_limit(FETCH_S + 20);
+  $until = time() + FETCH_S;
+  $part = "$TMP/$id.part";
+  try {
+    [$in, $h, $t] = fetch_open((string) ($b['url'] ?? ''), $until);
+    $mime = strtolower(trim(explode(';', $h['content-type'] ?? '')[0]));
+    if ($mime === 'text/html' || $mime === 'application/xhtml+xml') throw new InvalidArgumentException('Link prowadzi do strony, nie do pliku.');
+    $len = isset($h['content-length']) && !isset($h['transfer-encoding']) ? (int) $h['content-length'] : 0;
+    $free = @disk_free_space($LIB);
+    if ($len > MAX_FILE) throw new InvalidArgumentException('Plik za duży (najwyżej 2 GB).');
+    if ($free !== false && $free < $len * 2) throw new InvalidArgumentException('Brak miejsca na serwerze.');
+    $dst = fopen($part, 'wb');
+    for ($size = 0; !feof($in);) {
+      $buf = fread($in, 1 << 18);
+      if ($buf === false || stream_get_meta_data($in)['timed_out']) throw new InvalidArgumentException('Pobieranie przerwane.');
+      if (time() > $until) throw new InvalidArgumentException('Pobieranie trwa za długo: pobierz plik i wgraj go z dysku.');
+      $size += strlen($buf);
+      if ($size > MAX_FILE) throw new InvalidArgumentException('Plik za duży (najwyżej 2 GB).');
+      if (fwrite($dst, $buf) !== strlen($buf)) throw new InvalidArgumentException('Brak miejsca na serwerze.');
+    }
+    fclose($dst);
+    if ($size === 0 || ($len && $size !== $len)) throw new InvalidArgumentException($size ? 'Pobieranie przerwane.' : 'Pusty plik.');
+  } catch (InvalidArgumentException $e) { @unlink($part); fail(422, $e->getMessage()); }
+  file_put_contents("$TMP/$id.json", json_encode(['done' => 1, 'size' => $size, 'n' => 1]));
+  out(200, ['name' => fetch_name($h, $t['path'], $t['host'], $mime), 'mime' => $mime, 'size' => $size]);
+}
+if ($a === 'part') {
+  $id = (string) ($_GET['id'] ?? '');
+  if (!preg_match('/^[a-zA-Z0-9-]{8,64}$/', $id) || !is_file("$TMP/$id.json") || !is_file("$TMP/$id.part")) fail(404, 'Nie ma takiej wysyłki.');
+  header('Content-Type: application/octet-stream');
+  header('X-Content-Type-Options: nosniff');
+  header('Cache-Control: no-store');
+  header('Content-Length: ' . filesize("$TMP/$id.part"));
+  @set_time_limit(0);
+  while (ob_get_level()) ob_end_clean();
+  readfile("$TMP/$id.part");
+  exit;
 }
 
 // --- zatwierdzenie: hash treści, plik do blobs (raz), wpis w indeksie
