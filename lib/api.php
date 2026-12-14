@@ -11,6 +11,8 @@
 // POST ?a=part&id                 [K]   treść wysyłki id przed zatwierdzeniem (przeglądarka liczy z niej miniaturę)
 // POST ?a=commit&id               [K]   body JSON { name, folder, mime, meta, thumb (JPEG base64) } → { file, dup }
 // POST ?a=op                      [K]   body JSON { op: mkdir|rename|move|trash|restore|purge, ... } → { folders, files, usage[, created] }
+//                                       komentarze w polu pliku comments: comment { id, comment?, text, author, x?, y?, t? } (nowy albo zmiana),
+//                                       comment_done { id, comment, done }, comment_delete { id, comment }
 // POST ?a=usage                   [K]   body JSON { project: { id, name }, blobs: [...] }: pliki Biblioteki użyte w projekcie (D-073);
 //                                       treść użytego pliku zostaje na serwerze także po usunięciu wpisu z kosza
 // Odpowiedzi JSON: {ok:true,...} albo {ok:false,error} z kodem HTTP (poza get).
@@ -429,6 +431,29 @@ if ($a === 'op') {
           $folders = subtree($idx, array_values(array_filter($ids, $isFolder)));
           $files = array_column(array_filter($idx['files'], fn($f) => in_array($f['id'], $ids, true) || in_array($f['folder'], $folders, true)), 'id');
           drop($idx, $LIB, $files, $folders);
+          break;
+        case 'comment':
+        case 'comment_done':
+        case 'comment_delete':
+          $i = array_search((string) ($b['id'] ?? ''), array_column($idx['files'], 'id'), true);
+          if ($i === false) throw new InvalidArgumentException('Nie ma takiego pliku.');
+          $list = $idx['files'][$i]['comments'] ?? [];
+          $cid = (string) ($b['comment'] ?? '');
+          $n = $cid === '' ? false : array_search($cid, array_column($list, 'id'), true);
+          if ($n === false && ($cid !== '' || $b['op'] !== 'comment')) throw new InvalidArgumentException('Nie ma już tego komentarza.');
+          if ($b['op'] === 'comment_delete') array_splice($list, $n, 1);
+          elseif ($b['op'] === 'comment_done') $list[$n]['done'] = !empty($b['done']);
+          else {
+            $text = trim(preg_replace('/[\x00-\x08\x0b-\x1f\x7f]/u', '', (string) ($b['text'] ?? '')) ?? '');
+            if (!preg_match('/^.{1,2000}$/us', $text)) throw new InvalidArgumentException('Komentarz: od 1 do 2000 znaków.');
+            if ($n === false && count($list) >= 500) throw new InvalidArgumentException('Za dużo komentarzy przy tym pliku (najwyżej 500).');
+            $author = preg_match('/^.{1,60}/us', trim(preg_replace('/[\x00-\x1f\x7f]/u', '', (string) ($b['author'] ?? '')) ?? ''), $m) ? $m[0] : '';
+            $num = fn(string $k, float $max) => is_numeric($b[$k] ?? null) && is_finite((float) $b[$k]) ? round(min(max((float) $b[$k], 0), $max), 4) : null;
+            $c = ['text' => $text, 'author' => $author, 'x' => $num('x', 1), 'y' => $num('y', 1), 't' => $num('t', 86400)];
+            if ($n === false) $list[] = ['id' => new_id(), 'date' => time(), 'done' => false] + $c;
+            else $list[$n] = $c + $list[$n];
+          }
+          $idx['files'][$i]['comments'] = $list;
           break;
         default:
           throw new InvalidArgumentException('Nieznana operacja.');
