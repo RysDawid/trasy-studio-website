@@ -15,6 +15,12 @@
 //                                       comment_done { id, comment, done }, comment_delete { id, comment }
 // POST ?a=usage                   [K]   body JSON { project: { id, name }, blobs: [...] }: pliki Biblioteki użyte w projekcie (D-073);
 //                                       treść użytego pliku zostaje na serwerze także po usunięciu wpisu z kosza
+// Projekty (D-088): wpis pliku z polem project { id, rev, author, versions: [{ rev, date, author, size }] }, bez blob; treść w <PLAY_ROOT>/library/projects/
+// tylko z kluczem (nigdy przez ?a=get), ostatnie 20 wersji.
+// GET  ?a=project&file[&rev]      [K]   treść projektu (JSON), nagłówki X-Project-Rev, X-Project-Id, X-Project-Name
+// POST ?a=project_save&id         [K]   wysyłka id (chunk) jako nowa wersja; body JSON { file?, base, force?, name?, folder?, folder_name?, pid, author, meta, thumb, blobs }
+//                                       → { file }; 409 { conflict: plik } gdy serwer ma nowszą wersję niż base albo projekt pid już tu jest; 410: w koszu
+// POST ?a=op  project_copy { id, name } | project_restore { id, rev }
 // Odpowiedzi JSON: {ok:true,...} albo {ok:false,error} z kodem HTTP (poza get).
 
 declare(strict_types=1);
@@ -23,6 +29,9 @@ const MAX_FILE = 2 * 1024 * 1024 * 1024;
 const CHUNK_MAX = 64 * 1024 * 1024;
 const MAX_THUMB = 512 * 1024;
 const TRASH_DAYS = 30;
+const PROJECT_MAX = 64 * 1024 * 1024;
+const PROJECT_VERSIONS = 20;
+const INDEX_DAYS = 14; // dzienne kopie index.json
 // rozszerzenie zapisane przy treści i typ przy wysyłce; reszta jako .bin (application/octet-stream)
 const MIME = [
   'png' => 'image/png', 'jpg' => 'image/jpeg', 'jpeg' => 'image/jpeg', 'webp' => 'image/webp', 'gif' => 'image/gif', 'avif' => 'image/avif',
@@ -31,7 +40,7 @@ const MIME = [
   'aac' => 'audio/aac', 'flac' => 'audio/flac', 'ttf' => 'font/ttf', 'otf' => 'font/otf', 'woff' => 'font/woff', 'woff2' => 'font/woff2',
   'gpx' => 'application/gpx+xml', 'kml' => 'application/vnd.google-earth.kml+xml', 'kmz' => 'application/vnd.google-earth.kmz',
   'fit' => 'application/octet-stream', 'tcx' => 'application/xml', 'cube' => 'text/plain', 'json' => 'application/json',
-  'txt' => 'text/plain', 'csv' => 'text/csv', 'pdf' => 'application/pdf', 'zip' => 'application/zip', 'bin' => 'application/octet-stream',
+  'glb' => 'model/gltf-binary', 'txt' => 'text/plain', 'csv' => 'text/csv', 'pdf' => 'application/pdf', 'zip' => 'application/zip', 'bin' => 'application/octet-stream',
 ];
 const ORIGINS = ['https://app.trasy-studio.pl', 'https://trasy-studio.pl', 'https://www.trasy-studio.pl'];
 
@@ -104,6 +113,7 @@ if (in_array($origin, ORIGINS, true) || preg_match('#^http://(localhost|127\.0\.
   header('Vary: Origin');
   header('Access-Control-Allow-Headers: X-Publish-Key, Content-Type');
   header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
+  header('Access-Control-Expose-Headers: X-Project-Rev, X-Project-Id, X-Project-Name');
   header('Access-Control-Max-Age: 600');
 }
 if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') { http_response_code(204); exit; }
@@ -114,26 +124,40 @@ if (strlen($key) < 24) fail(401, 'Brak klucza serwera albo za krótki (min. 24 z
 $stored = is_file($KEYFILE) ? (json_decode((string) file_get_contents($KEYFILE), true)['hash'] ?? '') : '';
 if ($stored === '' || !password_verify($key, $stored)) { usleep(300000); fail(403, 'Nieprawidłowy klucz serwera.'); }
 
-foreach (["$LIB/blobs", "$LIB/tmp"] as $d) if (!is_dir($d) && !mkdir($d, 0700, true)) fail(500, 'Nie mogę utworzyć katalogu biblioteki.');
+foreach (["$LIB/blobs", "$LIB/tmp", "$LIB/projects"] as $d) if (!is_dir($d) && !mkdir($d, 0700, true)) fail(500, 'Nie mogę utworzyć katalogu biblioteki.');
 
 // --- indeks: odczyt i zmiana pod blokadą
 function blank(): array { return ['v' => 1, 'folders' => [], 'files' => [], 'usage' => []]; }
+// uszkodzony indeks to błąd, nie pusta biblioteka: inaczej czyszczenie kosza usunęłoby całą treść
 function read_index(string $LIB): array {
   $f = "$LIB/index.json";
-  $d = is_file($f) ? json_decode((string) file_get_contents($f), true) : null;
-  return is_array($d) ? $d + blank() : blank();
+  $raw = is_file($f) ? (string) file_get_contents($f) : '';
+  if ($raw === '') {
+    if (is_file($f) || glob("$LIB/index-*.json")) fail(500, 'Indeks biblioteki jest pusty: potrzebna kopia z serwera (index-RRRR-MM-DD.json).');
+    return blank();
+  }
+  $d = json_decode($raw, true);
+  if (!is_array($d)) fail(500, 'Indeks biblioteki jest uszkodzony: potrzebna kopia z serwera (index-RRRR-MM-DD.json).');
+  return $d + blank();
 }
+// zmiana pod blokadą; nowy indeks najpierw w pliku obok, potem podmiana (przerwany zapis nie psuje starego)
 function with_index(string $LIB, callable $fn): mixed {
-  $h = fopen("$LIB/index.json", 'c+');
+  $h = fopen("$LIB/index.lock", 'c');
   flock($h, LOCK_EX);
-  $raw = stream_get_contents($h);
-  $idx = ($raw ? json_decode($raw, true) : null) ?: blank();
-  $idx += blank();
-  try { $res = $fn($idx); }
-  catch (Throwable $e) { flock($h, LOCK_UN); fclose($h); throw $e; }
-  ftruncate($h, 0); rewind($h);
-  fwrite($h, json_encode($idx, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
-  fflush($h); flock($h, LOCK_UN); fclose($h);
+  $idx = read_index($LIB);
+  $before = json_encode($idx, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+  $res = $fn($idx); // wyjątek: bez zapisu, blokada schodzi z zamknięciem pliku
+  $json = json_encode($idx, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+  if ($json === false) fail(500, 'Nie mogę zapisać indeksu biblioteki.');
+  if ($json !== $before || !is_file("$LIB/index.json")) {
+    $day = "$LIB/index-" . date('Y-m-d') . '.json';
+    if (is_file("$LIB/index.json") && !is_file($day)) {
+      copy("$LIB/index.json", $day);
+      foreach (array_slice(array_reverse(glob("$LIB/index-*.json") ?: []), INDEX_DAYS) as $old) @unlink($old);
+    }
+    if (file_put_contents("$LIB/index.tmp", $json) !== strlen($json) || !rename("$LIB/index.tmp", "$LIB/index.json")) fail(500, 'Nie mogę zapisać indeksu biblioteki.');
+  }
+  flock($h, LOCK_UN); fclose($h);
   return $res;
 }
 function blob_path(string $LIB, string $name): string { return "$LIB/blobs/" . substr($name, 0, 2) . "/$name"; }
@@ -150,12 +174,45 @@ function folder_ok(array $idx, mixed $id): ?string {
 }
 // usuwa z indeksu wpisy i treść, do której nic już się nie odwołuje
 function drop(array &$idx, string $LIB, array $fileIds, array $folderIds): void {
+  foreach ($idx['files'] as $f) { // projekt usunięty na zawsze: jego pliki przestają być używane (chyba że mieszka już w pliku lokalnym)
+    $pid = $f['project']['id'] ?? null;
+    if ($pid !== null && in_array($f['id'], $fileIds, true) && !empty($idx['usage'][$pid]['lib'])) unset($idx['usage'][$pid]);
+  }
   $idx['files'] = array_values(array_filter($idx['files'], fn($f) => !in_array($f['id'], $fileIds, true)));
   $idx['folders'] = array_values(array_filter($idx['folders'], fn($f) => !in_array($f['id'], $folderIds, true)));
   $used = [];
-  foreach ($idx['files'] as $f) { $used[$f['blob']] = 1; if (!empty($f['thumb'])) $used[$f['thumb']] = 1; }
+  foreach ($idx['files'] as $f) { $used[$f['blob']] = 1; if (!empty($f['thumb'])) $used[$f['thumb']] = 1; foreach ($f['project']['versions'] ?? [] as $v) foreach ($v['blobs'] as $b) $used[$b] = 1; }
   foreach ($idx['usage'] as $u) foreach ($u['blobs'] as $b) $used[$b] = 1; // projekty: treść zostaje
   foreach (glob("$LIB/blobs/*/*") ?: [] as $p) if (!isset($used[basename($p)])) @unlink($p);
+  clean_projects($idx, $LIB);
+}
+// treść wersji, do której nic się już nie odwołuje
+function clean_projects(array $idx, string $LIB): void {
+  $used = [];
+  foreach ($idx['files'] as $f) foreach ($f['project']['versions'] ?? [] as $v) $used["{$v['hash']}.json"] = 1;
+  foreach (glob("$LIB/projects/*.json") ?: [] as $p) if (!isset($used[basename($p)])) @unlink($p);
+}
+function live_project(array $idx, string $pid): ?array {
+  foreach ($idx['files'] as $f) if (($f['project']['id'] ?? null) === $pid && empty($f['trashed'])) return $f;
+  return null;
+}
+function project_name(mixed $s): string { return clean_name(preg_replace('/\.json$/i', '', (string) $s)) . '.json'; }
+function short_text(mixed $s, int $n): string { return preg_match("/^.{1,$n}/us", trim(preg_replace('/[\x00-\x1f\x7f]/u', '', (string) $s) ?? ''), $m) ? $m[0] : ''; }
+function blob_list(mixed $b): array { return array_values(array_unique(array_filter(array_map('strval', (array) $b), fn($x) => (bool) preg_match('/^[0-9a-f]{64}\.[a-z0-9]{1,5}$/', $x)))); }
+function save_thumb(string $LIB, mixed $b64): ?string {
+  if (!is_string($b64) || strlen($b64) >= MAX_THUMB * 1.4) return null;
+  $jpg = base64_decode($b64, true);
+  if ($jpg === false || !str_starts_with($jpg, "\xFF\xD8\xFF")) return null;
+  $thumb = hash('sha256', $jpg) . '.jpg';
+  $tp = blob_path($LIB, $thumb);
+  if (!is_dir(dirname($tp))) mkdir(dirname($tp), 0700, true);
+  if (!is_file($tp)) file_put_contents($tp, $jpg);
+  return $thumb;
+}
+// plik dla przeglądarki: wersje projektu bez hashy i list użytych plików
+function public_file(array $f): array {
+  if (isset($f['project'])) $f['project']['versions'] = array_map(fn($v) => ['rev' => $v['rev'], 'date' => $v['date'], 'author' => $v['author'], 'size' => $v['size']], $f['project']['versions']);
+  return $f;
 }
 // poddrzewo folderu (z nim samym)
 function subtree(array $idx, array $roots): array {
@@ -173,7 +230,7 @@ function purge_old(array &$idx, string $LIB): void {
   $files = array_column(array_filter($idx['files'], fn($f) => (($f['trashed'] ?? 0) && $f['trashed'] < $limit) || in_array($f['folder'], $folders, true)), 'id');
   if ($folders || $files) drop($idx, $LIB, $files, $folders);
 }
-function public_index(array $idx): array { return ['folders' => $idx['folders'], 'files' => $idx['files'], 'usage' => (object) $idx['usage']]; }
+function public_index(array $idx): array { return ['folders' => $idx['folders'], 'files' => array_map('public_file', $idx['files']), 'usage' => (object) $idx['usage']]; }
 
 if ($a === 'list') {
   $idx = with_index($LIB, function (array &$idx) use ($LIB) { purge_old($idx, $LIB); return $idx; });
@@ -191,6 +248,27 @@ if ($a === 'info') {
     'used' => array_sum($used),
     'free' => @disk_free_space($LIB) ?: null,
   ]);
+}
+
+if ($a === 'project') {
+  $idx = read_index($LIB);
+  $i = array_search((string) ($_GET['file'] ?? ''), array_column($idx['files'], 'id'), true);
+  $f = $i === false ? null : $idx['files'][$i];
+  if (empty($f['project'])) fail(404, 'Nie ma takiego projektu w Bibliotece.');
+  $rev = (int) ($_GET['rev'] ?? $f['project']['rev']);
+  $v = array_values(array_filter($f['project']['versions'], fn($x) => $x['rev'] === $rev))[0] ?? null;
+  $file = $v ? "$LIB/projects/{$v['hash']}.json" : '';
+  if (!$v || !is_file($file)) fail(404, 'Nie ma już tej wersji projektu.');
+  header('Content-Type: application/json; charset=utf-8');
+  header('X-Content-Type-Options: nosniff');
+  header('Cache-Control: no-store');
+  header("X-Project-Rev: $rev");
+  header("X-Project-Id: {$f['project']['id']}");
+  header('X-Project-Name: ' . rawurlencode($f['name']));
+  header('Content-Length: ' . filesize($file));
+  while (ob_get_level()) ob_end_clean();
+  readfile($file);
+  exit;
 }
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') fail(405, 'POST');
@@ -350,22 +428,13 @@ if ($a === 'commit') {
   if (!is_dir(dirname($dst))) mkdir(dirname($dst), 0700, true);
   if (is_file($dst)) unlink($part); else rename($part, $dst);
   @unlink("$TMP/$id.json");
-  $thumb = null;
-  if (is_string($body['thumb'] ?? null) && strlen($body['thumb']) < MAX_THUMB * 1.4) {
-    $jpg = base64_decode($body['thumb'], true);
-    if ($jpg !== false && str_starts_with($jpg, "\xFF\xD8\xFF")) {
-      $thumb = hash('sha256', $jpg) . '.jpg';
-      $tp = blob_path($LIB, $thumb);
-      if (!is_dir(dirname($tp))) mkdir(dirname($tp), 0700, true);
-      if (!is_file($tp)) file_put_contents($tp, $jpg);
-    }
-  }
+  $thumb = save_thumb($LIB, $body['thumb'] ?? null);
   $meta = is_array($body['meta'] ?? null) ? $body['meta'] : [];
   if (strlen(json_encode($meta)) > 16384) $meta = [];
   try {
     $res = with_index($LIB, function (array &$idx) use ($name, $body, $hash, $blob, $thumb, $meta, $state) {
       $folder = folder_ok($idx, $body['folder'] ?? null);
-      foreach ($idx['files'] as $f) if ($f['hash'] === $hash && empty($f['trashed'])) return ['file' => $f, 'dup' => true];
+      foreach ($idx['files'] as $f) if ($f['hash'] === $hash && empty($f['trashed']) && empty($f['project'])) return ['file' => $f, 'dup' => true];
       $mime = (string) ($body['mime'] ?? '');
       $f = ['id' => new_id(), 'name' => $name, 'folder' => $folder, 'hash' => $hash, 'blob' => $blob, 'thumb' => $thumb,
         'mime' => preg_match('#^[a-z]+/[a-z0-9.+-]{1,80}$#i', $mime) ? $mime : '', 'size' => $state['size'], 'date' => time(), 'meta' => $meta, 'trashed' => 0];
@@ -376,16 +445,80 @@ if ($a === 'commit') {
   out(200, $res);
 }
 
+// --- projekt: wysłana treść jako nowa wersja. Serwer nie nadpisuje nowszej wersji niż ta, od której zaczął piszący (base), chyba że force
+if ($a === 'project_save') {
+  $id = (string) ($_GET['id'] ?? '');
+  if (!preg_match('/^[a-zA-Z0-9-]{8,64}$/', $id)) fail(400, 'Nieprawidłowe id wysyłki.');
+  $part = "$TMP/$id.part";
+  $state = is_file("$TMP/$id.json") ? json_decode((string) file_get_contents("$TMP/$id.json"), true) : null;
+  if (!$state || $state['done'] !== $state['n'] || !is_file($part)) fail(400, 'Wysyłka niepełna.');
+  $b = json_decode((string) file_get_contents('php://input'), true) ?: [];
+  $bad = function (int $code, string $msg, array $more = []) use ($part, $TMP, $id): never { @unlink($part); @unlink("$TMP/$id.json"); out($code, ['error' => $msg] + $more); };
+  if ($state['size'] > PROJECT_MAX) $bad(413, 'Projekt za duży (najwyżej 64 MB).');
+  $raw = (string) file_get_contents($part);
+  if (!str_contains(substr($raw, 0, 300), '"trasy-pro-project"') || !json_validate($raw)) $bad(400, 'To nie jest projekt Trasy Studio.');
+  unset($raw);
+  $pid = (string) ($b['pid'] ?? '');
+  if (!preg_match('/^[A-Za-z0-9_-]{4,64}$/', $pid)) $bad(400, 'Nieprawidłowe id projektu.');
+  $hash = hash_file('sha256', $part);
+  $blobs = blob_list($b['blobs'] ?? []);
+  if (count($blobs) > 2000) $bad(400, 'Za dużo plików.');
+  $thumb = save_thumb($LIB, $b['thumb'] ?? null);
+  $meta = is_array($b['meta'] ?? null) && strlen(json_encode($b['meta'])) <= 4096 ? $b['meta'] : [];
+  try {
+    $name = isset($b['name']) ? project_name($b['name']) : null;
+    $res = with_index($LIB, function (array &$idx) use ($LIB, $part, $b, $name, $pid, $hash, $blobs, $thumb, $meta, $state) {
+      $fid = (string) ($b['file'] ?? '');
+      $force = !empty($b['force']);
+      if ($fid !== '') {
+        $i = array_search($fid, array_column($idx['files'], 'id'), true);
+        if ($i === false || empty($idx['files'][$i]['project']) || !empty($idx['files'][$i]['trashed'])) return ['gone' => true];
+        if (!$force && $idx['files'][$i]['project']['rev'] !== (int) ($b['base'] ?? 0)) return ['conflict' => public_file($idx['files'][$i])];
+      } else {
+        $live = live_project($idx, $pid);
+        if ($live) return ['conflict' => public_file($live)];
+        $folder = folder_ok($idx, $b['folder'] ?? null);
+        if ($folder === null && !empty($b['folder_name'])) { // domyślny folder projektów na głównym poziomie: istniejący albo nowy
+          $want = clean_name($b['folder_name']);
+          foreach ($idx['folders'] as $x) if ($x['name'] === $want && $x['parent'] === null && empty($x['trashed'])) $folder = $x['id'];
+          if ($folder === null) { $folder = new_id(); $idx['folders'][] = ['id' => $folder, 'name' => $want, 'parent' => null, 'trashed' => 0]; }
+        }
+        $idx['files'][] = ['id' => new_id(), 'name' => $name ?? 'Projekt.json', 'folder' => $folder, 'hash' => $hash, 'blob' => '', 'thumb' => null, 'mime' => 'application/json',
+          'size' => 0, 'date' => 0, 'meta' => [], 'trashed' => 0, 'project' => ['id' => $pid, 'rev' => 0, 'author' => '', 'versions' => []]];
+        $i = count($idx['files']) - 1;
+      }
+      $dst = "$LIB/projects/$hash.json";
+      if (!is_file($dst) && !copy($part, $dst)) throw new RuntimeException('Brak miejsca na serwerze.');
+      $f = $idx['files'][$i];
+      $p = $f['project'];
+      $p['rev']++;
+      $p['author'] = short_text($b['author'] ?? '', 60);
+      $p['versions'][] = ['rev' => $p['rev'], 'date' => time(), 'author' => $p['author'], 'size' => $state['size'], 'hash' => $hash, 'blobs' => $blobs];
+      $p['versions'] = array_slice($p['versions'], -PROJECT_VERSIONS);
+      if ($name !== null) $f['name'] = $name;
+      if ($thumb) $f['thumb'] = $thumb;
+      $idx['files'][$i] = $f = array_merge($f, ['hash' => $hash, 'size' => $state['size'], 'date' => time(), 'meta' => $meta, 'project' => $p]);
+      $idx['usage'][$f['project']['id']] = ['name' => preg_replace('/\.json$/i', '', $f['name']), 'date' => time(), 'blobs' => $blobs, 'lib' => true];
+      clean_projects($idx, $LIB);
+      return ['file' => public_file($f)];
+    });
+  } catch (InvalidArgumentException $e) { $bad(400, $e->getMessage()); } catch (RuntimeException $e) { $bad(507, $e->getMessage()); }
+  if (isset($res['gone'])) $bad(410, 'Projektu nie ma już w Bibliotece (kosz albo usunięty).');
+  if (isset($res['conflict'])) $bad(409, 'W Bibliotece jest nowsza wersja tego projektu.', $res);
+  @unlink($part); @unlink("$TMP/$id.json");
+  out(200, $res);
+}
+
 // --- rejestr użycia: projekt → pliki Biblioteki (pusta lista usuwa projekt z rejestru)
 if ($a === 'usage') {
   $b = json_decode((string) file_get_contents('php://input'), true) ?: [];
   $pid = (string) ($b['project']['id'] ?? '');
   if (!preg_match('/^[A-Za-z0-9_-]{4,64}$/', $pid)) fail(400, 'Nieprawidłowe id projektu.');
-  $blobs = array_values(array_unique(array_filter(array_map('strval', (array) ($b['blobs'] ?? [])), fn($x) => (bool) preg_match('/^[0-9a-f]{64}\.[a-z0-9]{1,5}$/', $x))));
+  $blobs = blob_list($b['blobs'] ?? []);
   if (count($blobs) > 2000) fail(400, 'Za dużo plików.');
   $name = preg_match('/^.{1,120}/us', trim((string) ($b['project']['name'] ?? '')), $m) ? $m[0] : $pid;
   with_index($LIB, function (array &$idx) use ($pid, $name, $blobs) {
-    if ($blobs) $idx['usage'][$pid] = ['name' => $name, 'date' => time(), 'blobs' => $blobs];
+    if ($blobs) $idx['usage'][$pid] = ['name' => $name, 'date' => time(), 'blobs' => $blobs] + (live_project($idx, $pid) ? ['lib' => true] : []);
     else unset($idx['usage'][$pid]);
   });
   out(200, ['project' => $pid, 'blobs' => count($blobs)]);
@@ -406,7 +539,7 @@ if ($a === 'op') {
           break;
         case 'rename':
           $name = clean_name($b['name'] ?? '');
-          foreach (['folders', 'files'] as $k) foreach ($idx[$k] as &$x) if ($x['id'] === ($b['id'] ?? '')) $x['name'] = $name;
+          foreach (['folders', 'files'] as $k) foreach ($idx[$k] as &$x) if ($x['id'] === ($b['id'] ?? '')) $x['name'] = isset($x['project']) ? project_name($name) : $name;
           unset($x);
           break;
         case 'move':
@@ -431,6 +564,28 @@ if ($a === 'op') {
           $folders = subtree($idx, array_values(array_filter($ids, $isFolder)));
           $files = array_column(array_filter($idx['files'], fn($f) => in_array($f['id'], $ids, true) || in_array($f['folder'], $folders, true)), 'id');
           drop($idx, $LIB, $files, $folders);
+          break;
+        case 'project_copy':
+        case 'project_restore':
+          $i = array_search((string) ($b['id'] ?? ''), array_column($idx['files'], 'id'), true);
+          if ($i === false || empty($idx['files'][$i]['project'])) throw new InvalidArgumentException('Nie ma takiego projektu w Bibliotece.');
+          $f = $idx['files'][$i];
+          $rev = $b['op'] === 'project_copy' ? $f['project']['rev'] : (int) ($b['rev'] ?? 0);
+          $v = array_values(array_filter($f['project']['versions'], fn($x) => $x['rev'] === $rev))[0] ?? null;
+          if (!$v) throw new InvalidArgumentException('Nie ma już tej wersji projektu.');
+          $v = ['rev' => $b['op'] === 'project_copy' ? 1 : $f['project']['rev'] + 1, 'date' => time(), 'author' => short_text($b['author'] ?? '', 60)] + $v;
+          $f = array_merge($f, ['hash' => $v['hash'], 'size' => $v['size'], 'date' => time()]);
+          if ($b['op'] === 'project_copy') { // kopia to osobny projekt: nowe id, własne wersje, bez komentarzy
+            $created = $f['id'] = new_id();
+            $f['name'] = project_name($b['name'] ?? $f['name']);
+            $f['project'] = ['id' => 'p-' . new_id() . new_id(), 'rev' => 1, 'author' => $v['author'], 'versions' => [$v]];
+            unset($f['comments']);
+            $idx['files'][] = $f;
+          } else {
+            $f['project'] = ['id' => $f['project']['id'], 'rev' => $v['rev'], 'author' => $v['author'], 'versions' => array_slice([...$f['project']['versions'], $v], -PROJECT_VERSIONS)];
+            $idx['files'][$i] = $f;
+          }
+          $idx['usage'][$f['project']['id']] = ['name' => preg_replace('/\.json$/i', '', $f['name']), 'date' => time(), 'blobs' => $v['blobs'], 'lib' => true];
           break;
         case 'comment':
         case 'comment_done':
